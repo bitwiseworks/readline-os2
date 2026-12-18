@@ -77,7 +77,121 @@ extern int errno;
 #endif
 
 #if defined(__LIBCN__)
-int waiting_char = -1;
+/* Unified pushback FIFO for the OS/2 _read_kbd() input path.
+ *
+ * _read_kbd() has no non-destructive "is a byte available?" query, so
+ * availability is tested by a DESTRUCTIVE poll (_read_kbd(0,0,0)) whose result
+ * must be buffered somewhere EVERY reader can see. The original port used two
+ * separate stashes -- a single `waiting_char` int and a static `esq` string
+ * for decoded arrow keys -- and the availability checks (rl_gather_tyi,
+ * _rl_input_available) only ever consulted `waiting_char`. So a half-drained
+ * arrow sequence (esq) or a byte polled by one site and read through another
+ * (a replaced rl_getc_function) was invisible to "is input available?",
+ * producing dropped/stuck input (observed: burst loss, Ctrl-R-then-arrow,
+ * _rl_input_available()==1 forever with a custom getc). One FIFO that all
+ * three functions push to and pop from removes the class of bug: whatever was
+ * destructively polled is always visible to the next availability check and
+ * the next read, whichever function makes it. */
+
+/* Ring capacity is RL_KBD_PB_MAX-1 usable bytes (head==tail means empty). Sized
+ * to comfortably hold one decoded escape sequence (<=3 bytes) plus slack; in
+ * practice rl_kbd_fill() short-circuits on a non-empty FIFO so it never holds
+ * more than one polled item, but rl_kbd_push_seq() below refuses to push a
+ * sequence that would not fit WHOLE, so a full ring never strands a partial
+ * ESC-[ prefix (adversarial-review SUGGESTION 2). */
+#define RL_KBD_PB_MAX 16
+static unsigned char rl_kbd_pb[RL_KBD_PB_MAX];
+static int rl_kbd_pb_head = 0, rl_kbd_pb_tail = 0;
+
+static int rl_kbd_pb_empty (void) { return rl_kbd_pb_head == rl_kbd_pb_tail; }
+
+static int rl_kbd_pb_space (void)
+{
+  return (rl_kbd_pb_head - rl_kbd_pb_tail - 1 + RL_KBD_PB_MAX) % RL_KBD_PB_MAX;
+}
+
+static void rl_kbd_pb_push (unsigned char c)
+{
+  int n = (rl_kbd_pb_tail + 1) % RL_KBD_PB_MAX;
+  if (n != rl_kbd_pb_head)
+    {
+      rl_kbd_pb[rl_kbd_pb_tail] = c;
+      rl_kbd_pb_tail = n;
+    }
+}
+
+/* Push a whole NUL-terminated byte sequence, or nothing if it will not fit --
+ * never a partial sequence. */
+static void rl_kbd_push_seq (const char *seq)
+{
+  int len = (int) strlen (seq);
+  if (len > rl_kbd_pb_space ())
+    return;
+  while (*seq)
+    rl_kbd_pb_push ((unsigned char) *seq++);
+}
+
+static int rl_kbd_pb_pop (void)
+{
+  int c;
+  if (rl_kbd_pb_empty ())
+    return -1;
+  c = rl_kbd_pb[rl_kbd_pb_head];
+  rl_kbd_pb_head = (rl_kbd_pb_head + 1) % RL_KBD_PB_MAX;
+  return c;
+}
+
+/* Decode an extended (scan-code) key -- a leading 0 from _read_kbd, already
+ * consumed by the caller -- into its ANSI sequence in the FIFO. @a blocking
+ * selects how the SCAN CODE that follows the 0 is fetched:
+ *   1 (from rl_getc): may block (_read_kbd(0,1,0)); a real read is allowed to.
+ *   0 (from an availability probe): must NOT block -- an "is input available?"
+ *      query that blocks is a hang (adversarial-review CRITICAL 2). OS/2
+ *      delivers the 0 and its scan code from ONE KbdCharIn, so a non-blocking
+ *      poll normally has the scan code ready immediately; if it somehow is not,
+ *      emit a bare ESC rather than block, and let readline resync.
+ * On the pty this path is rarely hit -- os2term sends "\033[A" byte sequences
+ * that flow through the normal char path -- but a bare OS/2 console still
+ * delivers scan codes here. */
+static void rl_kbd_push_ext (int blocking)
+{
+  int sc = blocking ? _read_kbd (0, 1, 0) : _read_kbd (0, 0, 0);
+  const char *seq = NULL;
+  switch (sc)
+    {
+      case 'H': seq = "\033[A"; break;  /* Up    */
+      case 'P': seq = "\033[B"; break;  /* Down  */
+      case 'M': seq = "\033[C"; break;  /* Right */
+      case 'K': seq = "\033[D"; break;  /* Left  */
+      case 'G': seq = "\033[H"; break;  /* Home  */
+      case 'O': seq = "\033[F"; break;  /* End   */
+      case 'R': seq = "\033[R"; break;  /* Insert (as in the original port) */
+      case 'S': seq = "\033[S"; break;  /* Delete (unchanged) */
+      case -1:  seq = "\033";  break;   /* scan code not ready -> bare ESC */
+      default:  return;                 /* unknown scan code -> nothing */
+    }
+  rl_kbd_push_seq (seq);
+}
+
+/* If the FIFO is empty, do ONE non-blocking destructive poll and buffer what it
+ * yields (decoding an extended key). Returns non-zero if the FIFO has data
+ * afterwards, i.e. input is available. NEVER blocks (CRITICAL 2). Safe to call
+ * repeatedly: a non-empty FIFO short-circuits, so it never polls over buffered
+ * input. */
+static int rl_kbd_fill (void)
+{
+  int c;
+  if (!rl_kbd_pb_empty ())
+    return 1;
+  c = _read_kbd (0, 0, 0);             /* -1 = nothing pending */
+  if (c == -1)
+    return 0;
+  if (c == 0)
+    rl_kbd_push_ext (0);               /* non-blocking scan-code fetch */
+  else
+    rl_kbd_pb_push ((unsigned char) c); /* incl. 0x1A; rl_getc maps it to EOF */
+  return !rl_kbd_pb_empty ();
+}
 #endif
 
 #if defined (HAVE_PSELECT)
@@ -215,17 +329,25 @@ rl_gather_tyi (void)
   int tty;
 #if defined (__LIBCN__)
   tty = fileno (rl_instream);
-  if (isatty (tty) && (waiting_char = _read_kbd(0, 0, 0)) != -1 && ibuffer_space ())
+  /* Interactive (console/pty): the FIFO is the single source of truth for
+     "is a byte buffered". rl_kbd_fill() buffers one polled byte if the FIFO is
+     empty; the read goes through rl_getc_function, which pops the same FIFO --
+     so nothing can be polled by one function and lost by another. */
+  if (isatty (tty))
     {
-      int i;
-      i = (*rl_getc_function) (rl_instream);
-      rl_stuff_char (i);
-      return 1;
+      if (rl_kbd_fill () && ibuffer_space ())
+        {
+          rl_stuff_char ((*rl_getc_function) (rl_instream));
+          return 1;
+        }
+      return 0;
     }
-  return 0;
+  /* Non-tty (pipe/file): fall through to the standard select/FIONREAD/read
+     path below, which works on kLIBC fds and lets a replaced rl_getc_function
+     behave exactly as on Unix. */
+#endif // __LIBCN__
 
-#else // __LIBCN__
-
+  {
   register int tem, result;
   int chars_avail, k;
   char input;
@@ -323,7 +445,7 @@ rl_gather_tyi (void)
     }
 
   return 1;
-#endif // __LIBCN__
+  }
 }
 
 int
@@ -346,13 +468,6 @@ rl_set_keyboard_input_timeout (int u)
 int
 _rl_input_available (void)
 {
-#if defined (__LIBCN__)
-  int tty;
-  tty = fileno (rl_instream);
-  if (isatty (tty) && (waiting_char = _read_kbd(0, 0, 0)) != -1)
-    return 1;
-#else // __LIBCN__
-
 #if defined(HAVE_SELECT)
   fd_set readfds, exceptfds;
   struct timeval timeout;
@@ -361,6 +476,35 @@ _rl_input_available (void)
   int chars_avail;
 #endif
   int tty;
+
+#if defined (__LIBCN__)
+  /* Interactive (console/pty): availability == the FIFO has (or can be filled
+     with) a byte. Consults the SAME FIFO that rl_getc()/rl_gather_tyi() drain,
+     so a byte polled here is never stranded (the old code stashed into
+     `waiting_char`, which a replaced rl_getc_function never cleared -> this
+     returned 1 forever). Honors _keyboard_input_timeout by polling in slices,
+     matching the select()-based path below -- readline uses this timeout to
+     wait for the rest of a multi-byte key/ESC sequence, and an instantaneous
+     poll dropped that wait (adversarial-review WARNING 1). Non-tty falls
+     through to the POSIX select/FIONREAD path. */
+  if (isatty (fileno (rl_instream)))
+    {
+      int waited = 0;
+      if (rl_kbd_fill ())
+        return 1;
+      while (waited < _keyboard_input_timeout)
+        {
+          int slice = 10000;                    /* 10 ms in usec */
+          if (slice > _keyboard_input_timeout - waited)
+            slice = _keyboard_input_timeout - waited;
+          usleep (slice);
+          if (rl_kbd_fill ())
+            return 1;
+          waited += slice;
+        }
+      return 0;
+    }
+#endif
 
   if (rl_input_available_hook)
     return (*rl_input_available_hook) ();
@@ -389,7 +533,6 @@ _rl_input_available (void)
     return (_kbhit ());
 #endif
 
-#endif // __LIBCN__
   return 0;
 }
 
@@ -535,48 +678,60 @@ rl_getc (FILE *stream)
 #if defined (__LIBCN__)
   if (isatty (fileno (stream)))
     {
-      static const char *esq_seq[]=
-        { "\033[A", "\033[B", "\033[C", "\033[D", "\033[H", "\033[F",
-        "\033[R", "\033[S" };
-      static const char *esq = NULL;
-      if (esq)
+      /* Interactive: drain the unified FIFO first (it holds bytes that an
+         availability poll destructively removed, and the decoded bytes of an
+         extended key -- one buffer, so nothing is stranded across
+         rl_getc/_rl_input_available/rl_gather_tyi). Only block on a fresh
+         _read_kbd() when the FIFO is empty. */
+      result = rl_kbd_pb_pop ();
+      while (result == -1)
         {
-          c = *esq++;
-          if (*esq == 0)
-            esq = NULL;
-        } else {
-          while(1)
+          result = _read_kbd (0, 1, 0);   /* block for the next byte */
+          if (result < 0)
             {
-              result = _read_kbd (0, 1, 0);
-              if (result == 0)
+              /* _read_kbd collapses EOF and error into -1. errno distinguishes:
+                 EINTR means a SIGNAL interrupted the read (e.g. SIGWINCH on a
+                 window resize, or SIGINT) -- this is NOT end-of-input. Letting
+                 it fall through to EOF made bash exit ("exit") on every resize
+                 (regression from the CRITICAL-3 -1->EOF change). Process the
+                 signal and retry, exactly as the non-LIBCN rl_getc loop does.
+                 A non-EINTR -1 is a genuine EOF/close -> return EOF (so a closed
+                 slave still terminates readline instead of spinning on 0xFF). */
+              if (errno == EINTR)
                 {
-                  int no;
-                  result =  _read_kbd (0, 1, 0);
-                  switch(result)
-                    {
-                      case 'H': no= 0; break; // Arrow Up
-                      case 'P': no= 1; break; // Arrow Down
-                      case 'M': no= 2; break; // Arrow Left
-                      case 'K': no= 3; break; // Arrow Right
-                      case 'G': no= 4; break; // Home key
-                      case 'O': no= 5; break; // End key
-                      case 'R': no= 6; break; // Insert key
-                      case 'S': no= 7; break; // Del key 
-                      default: continue;
-                    }
-                  esq = esq_seq[no];
-                  c = *esq++;
-                  break;
-                } else {
-                  if(result == 0x1A)
-                    return (EOF); // Ctrl-Z
-                  c = result;
-                  break;
+                  RL_CHECK_SIGNALS ();
+                  if (rl_done)
+                    return ('\n');
+                  result = -1;            /* retry the blocking read */
+                  continue;
                 }
+              return (RL_ISSTATE (RL_STATE_READCMD) ? READERR : EOF);
+            }
+          if (result == 0)                /* extended key: decode into FIFO */
+            {
+              rl_kbd_push_ext (1);        /* blocking scan-code fetch is OK here */
+              result = rl_kbd_pb_pop ();  /* -1 if unknown scan code -> retry */
             }
         }
-        return (c);
+      if (result == 0x1A)                 /* Ctrl-Z -> EOF */
+        return (EOF);
+      c = (unsigned char) result;
+      return (c);
     }
+  /* Non-tty (pipe/file) under LIBCN: the original code fell off the end of the
+     function here with NO return -> an indeterminate value, breaking
+     `cmd | bash` and here-strings/here-docs. Read the byte stream directly. */
+  {
+    int r;
+    do
+      r = read (fileno (stream), &c, 1);
+    while (r < 0 && errno == EINTR);
+    if (r == 1)
+      return (c);
+    if (r == 0)
+      return (EOF);
+    return (RL_ISSTATE (RL_STATE_READCMD) ? READERR : EOF);
+  }
 #else // __LIBCN__
 
 #if defined (HAVE_PSELECT)
